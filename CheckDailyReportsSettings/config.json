@@ -1,0 +1,16 @@
+{
+    "target_dir": [
+        "G:\\マイドライブ\\python\\テスト\\日報入力チェック\\日報\\リンク\\頚城",
+        "G:\\マイドライブ\\python\\テスト\\日報入力チェック\\日報\\リンク\\黒井"
+    ],
+    "template_file": "G:\\マイドライブ\\python\\テスト\\日報入力チェック\\テスト\\フォーマット\\日報基準テンプレート.xlsm",
+    "filename_filter": "2026-12",
+    "auto_today_ym": true,
+    "check_smart_scan": true,
+    "check_mng_no": true,
+    "check_code_integrity": true,
+    "check_numeric_format": true,
+    "check_time_multiples": true,
+    "check_template_compare": true,
+    "time_multiple_val": "60"
+}

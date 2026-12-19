@@ -1,7 +1,9 @@
 # tsukasamiyashita/checkdailyreports/CheckDailyReports-94e7e606e86357cba1e8adce22bf563302ea0859/app.py
 import os
+import io
 import re
 import sys
+import time
 import json
 import threading
 from datetime import datetime
@@ -9,6 +11,16 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import openpyxl
 from openpyxl.utils import column_index_from_string
+
+
+class FileReadTimeoutError(TimeoutError):
+    """ファイルの読み込みがタイムアウトした際に送出される例外"""
+    pass
+
+
+class FileReadCancelledError(Exception):
+    """ユーザーの中止操作によりファイル読み込みが中断された際に送出される例外"""
+    pass
 
 def resource_path(relative_path):
     """ Get absolute path to resource, works for dev and for PyInstaller """
@@ -39,16 +51,21 @@ def get_app_data_dir():
     return target_dir
 
 class DailyReportCheckerApp:
+    # ネットワークドライブや他者が開いているファイルでハングするのを防ぐための読み込み設定
+    FILE_READ_TIMEOUT_SEC = 20.0
+    FILE_READ_RETRY_COUNT = 1
+    FILE_READ_RETRY_WAIT_SEC = 0.5
+
     def __init__(self, root):
         self.root = root
-        self.root.title("CheckDailyReports-v1.2.0")
+        self.root.title("CheckDailyReports-v1.3.0")
         self.root.geometry("900x750")
         self.root.minsize(800, 600)
         
         # Windowsのタスクバーにカスタムアイコンを正しく表示するための処理
         try:
             import ctypes
-            myappid = 'tsukasamiyashita.checkdailyreports.checker.v1.2.0'
+            myappid = 'tsukasamiyashita.checkdailyreports.checker.v1.3.0'
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
         except Exception:
             pass
@@ -88,6 +105,8 @@ class DailyReportCheckerApp:
         
         # 状態保持変数
         self.template_file = tk.StringVar() # 基準テンプレートファイルのパス
+        self.filename_filter_var = tk.StringVar(value="") # ファイル名に含まれる文字フィルター(カンマ区切り可)
+        self.auto_today_ym_var = tk.BooleanVar(value=True) # 起動時にファイル名フィルターを現在の年月(YYYY-MM)にする(デフォルトON)
         
         # 行・列の設定変数（UI非表示でもデフォルト値として機能）
         self.start_row_var = tk.StringVar(value="8")
@@ -148,7 +167,7 @@ class DailyReportCheckerApp:
         
         ver_label = tk.Label(
             header_frame,
-            text="v1.2.0",
+            text="v1.3.0",
             font=("Yu Gothic UI", 10, "italic"),
             bg=self.bg_color,
             fg="#6b7280"
@@ -159,8 +178,12 @@ class DailyReportCheckerApp:
         folder_frame = ttk.LabelFrame(main_frame, text=" 1. 対象フォルダ選択 (複数登録可能) ", padding=10)
         folder_frame.pack(fill=tk.X, pady=(0, 10))
 
+        # 上段: フォルダリストと操作ボタン
+        folder_top_row = ttk.Frame(folder_frame)
+        folder_top_row.pack(fill=tk.X, expand=True)
+
         # リストボックスとスクロールバーのコンテナ
-        list_container = ttk.Frame(folder_frame)
+        list_container = ttk.Frame(folder_top_row)
         list_container.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
 
         self.folder_scrollbar = ttk.Scrollbar(list_container, orient=tk.VERTICAL)
@@ -177,7 +200,7 @@ class DailyReportCheckerApp:
         self.folder_scrollbar.config(command=self.folder_listbox.yview)
 
         # 操作ボタンのコンテナ (右側配置)
-        btn_container = ttk.Frame(folder_frame)
+        btn_container = ttk.Frame(folder_top_row)
         btn_container.pack(side=tk.RIGHT, fill=tk.Y)
 
         add_btn = ttk.Button(btn_container, text="追加 (＋)", command=self._add_folder)
@@ -188,6 +211,54 @@ class DailyReportCheckerApp:
 
         save_folder_btn = ttk.Button(btn_container, text="保存", command=self._save_config_with_message)
         save_folder_btn.pack(fill=tk.X, pady=2)
+
+        # 下段: ファイル名フィルター入力欄 (指定文字を含むExcelファイルのみチェック)
+        file_filter_row = ttk.Frame(folder_frame)
+        file_filter_row.pack(fill=tk.X, pady=(8, 0))
+
+        ttk.Label(
+            file_filter_row,
+            text="ファイル名フィルター (含む文字・任意 / カンマ区切りで複数可):",
+            font=("Yu Gothic UI", 9)
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        self.filename_filter_entry = ttk.Entry(
+            file_filter_row,
+            textvariable=self.filename_filter_var,
+            font=("Yu Gothic UI", 10)
+        )
+        self.filename_filter_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+
+        self.today_ym_btn = ttk.Button(
+            file_filter_row,
+            text="現在の年月",
+            width=11,
+            command=self._set_filename_filter_today_ym
+        )
+        self.today_ym_btn.pack(side=tk.LEFT, padx=(0, 5))
+
+        self.prev_ym_btn = ttk.Button(
+            file_filter_row,
+            text="先月の年月",
+            width=11,
+            command=self._set_filename_filter_prev_ym
+        )
+        self.prev_ym_btn.pack(side=tk.LEFT, padx=(0, 5))
+
+        clear_name_filter_btn = ttk.Button(
+            file_filter_row,
+            text="クリア",
+            width=8,
+            command=lambda: self.filename_filter_var.set("")
+        )
+        clear_name_filter_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.auto_today_ym_chk = ttk.Checkbutton(
+            file_filter_row,
+            text="起動時に現在の年月を自動設定",
+            variable=self.auto_today_ym_var
+        )
+        self.auto_today_ym_chk.pack(side=tk.LEFT)
 
         # 基準テンプレートファイル選択エリア
         template_frame = ttk.LabelFrame(main_frame, text=" 2. 基準テンプレートファイル選択 (入力以外の書き換えチェック用) ", padding=10)
@@ -442,76 +513,182 @@ class DailyReportCheckerApp:
         cancel_btn.pack(side=tk.LEFT, expand=True, padx=(5, 20))
 
     def _show_readme_help(self):
-        """ README.md の内容を美しく整形して表示するサブウィンドウを起動する """
+        """ README.md の内容をモダンで見やすい2ペイン構成（目次＋本文＋検索）で表示する """
         popup = tk.Toplevel(self.root)
-        popup.title("ヘルプ (README)")
-        popup.geometry("800x650")
-        popup.minsize(600, 450)
+        popup.title("ヘルプ - CheckDailyReports ご利用ガイド")
+        popup.geometry("960x720")
+        popup.minsize(760, 520)
         popup.transient(self.root)
         popup.grab_set()
-        popup.configure(bg="#f3f4f6") # メイン背景色に合わせる
+        popup.configure(bg="#f3f4f6")
+        popup.bind("<Escape>", lambda e: popup.destroy())
 
-        # 上部タイトルヘッダー
-        header_lbl = tk.Label(
-            popup, 
-            text="📖 ご利用ガイド・ヘルプ", 
-            font=("Yu Gothic UI", 14, "bold"),
-            bg="#f3f4f6",
-            fg="#1f2937",
+        font_family = "Yu Gothic UI"
+
+        # ウィンドウを親ウィンドウ中央付近に配置
+        try:
+            popup.update_idletasks()
+            rx = self.root.winfo_rootx()
+            ry = self.root.winfo_rooty()
+            rw = self.root.winfo_width()
+            rh = self.root.winfo_height()
+            pw, ph = 960, 720
+            x = max(0, rx + (rw - pw) // 2)
+            y = max(0, ry + (rh - ph) // 2)
+            popup.geometry(f"{pw}x{ph}+{x}+{y}")
+        except Exception:
+            pass
+
+        # ==========================================
+        # 上部ブランドヘッダー（常にライトモード調和のブルーバナー）
+        # ==========================================
+        header_frame = tk.Frame(popup, bg="#2563eb", padx=24, pady=16)
+        header_frame.pack(fill=tk.X, side=tk.TOP)
+
+        title_row = tk.Frame(header_frame, bg="#2563eb")
+        title_row.pack(fill=tk.X, anchor="w")
+
+        tk.Label(
+            title_row,
+            text="ご利用ガイド・ヘルプ",
+            font=(font_family, 15, "bold"),
+            bg="#2563eb",
+            fg="#ffffff"
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            title_row,
+            text="v1.3.0",
+            font=(font_family, 9, "bold"),
+            bg="#1d4ed8",
+            fg="#dbeafe",
+            padx=8,
+            pady=2
+        ).pack(side=tk.LEFT, padx=(10, 0), pady=(3, 0))
+
+        tk.Label(
+            header_frame,
+            text="基本操作、各チェック項目の説明、ファイルが開けない場合などの対処方法をまとめています。",
+            font=(font_family, 9),
+            bg="#2563eb",
+            fg="#dbeafe",
             anchor="w"
+        ).pack(fill=tk.X, pady=(4, 0))
+
+        # ==========================================
+        # ツールバー（キーワード検索・先頭へ戻る）
+        # ==========================================
+        toolbar = tk.Frame(popup, bg="#ffffff", padx=20, pady=8, highlightthickness=1, highlightbackground="#e5e7eb")
+        toolbar.pack(fill=tk.X, side=tk.TOP)
+
+        tk.Label(toolbar, text="ヘルプ内を検索:", font=(font_family, 9), bg="#ffffff", fg="#374151").pack(side=tk.LEFT, padx=(0, 6))
+
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(toolbar, textvariable=search_var, width=28, font=(font_family, 9))
+        search_entry.pack(side=tk.LEFT, padx=(0, 6))
+
+        search_count_lbl = tk.Label(toolbar, text="", font=(font_family, 9), bg="#ffffff", fg="#6b7280")
+
+        # ==========================================
+        # メイン2ペインコンテナ（左: 目次 / 右: 本文）
+        # ==========================================
+        content_wrapper = tk.Frame(popup, bg="#f3f4f6", padx=16, pady=12)
+        content_wrapper.pack(fill=tk.BOTH, expand=True)
+
+        # 左サイドバー（目次）
+        sidebar = tk.Frame(
+            content_wrapper,
+            bg="#ffffff",
+            width=230,
+            highlightthickness=1,
+            highlightbackground="#e5e7eb"
         )
-        header_lbl.pack(fill=tk.X, padx=20, pady=(15, 5))
+        sidebar.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 12))
+        sidebar.pack_propagate(False)
 
-        frm = ttk.Frame(popup, padding=(20, 5, 20, 10))
-        frm.pack(fill=tk.BOTH, expand=True)
+        sidebar_header = tk.Frame(sidebar, bg="#f8fafc", padx=14, pady=10, highlightthickness=1, highlightbackground="#e5e7eb")
+        sidebar_header.pack(fill=tk.X)
+        tk.Label(
+            sidebar_header,
+            text="目次",
+            font=(font_family, 10, "bold"),
+            bg="#f8fafc",
+            fg="#1e3a8a",
+            anchor="w"
+        ).pack(fill=tk.X)
 
-        # テキストボックスとスクロールバー
-        scroll_y = ttk.Scrollbar(frm, orient=tk.VERTICAL)
+        toc_container = tk.Frame(sidebar, bg="#ffffff", padx=8, pady=8)
+        toc_container.pack(fill=tk.BOTH, expand=True)
+
+        # 右ドキュメントカード
+        doc_card = tk.Frame(
+            content_wrapper,
+            bg="#ffffff",
+            highlightthickness=1,
+            highlightbackground="#e5e7eb"
+        )
+        doc_card.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        scroll_y = ttk.Scrollbar(doc_card, orient=tk.VERTICAL)
         text_area = tk.Text(
-            frm, 
-            wrap=tk.WORD, 
+            doc_card,
+            wrap=tk.WORD,
             yscrollcommand=scroll_y.set,
             bg="#ffffff",
+            fg="#1f2937",
             bd=0,
-            highlightthickness=1,
-            highlightbackground="#e5e7eb",
-            highlightcolor="#e5e7eb",
-            padx=25,
-            pady=25
+            highlightthickness=0,
+            padx=28,
+            pady=22,
+            cursor="arrow"
         )
         scroll_y.config(command=text_area.yview)
-
         scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
         text_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Windows環境で綺麗に表示されるフォントを指定
-        font_family = "Yu Gothic UI"
-
-        # スタイルの詳細設定
-        text_area.tag_configure("title", font=(font_family, 16, "bold"), foreground="#1e3a8a", spacing1=10, spacing3=15)
-        text_area.tag_configure("h1", font=(font_family, 13, "bold"), foreground="#2563eb", spacing1=20, spacing3=10)
-        text_area.tag_configure("h2", font=(font_family, 11, "bold"), foreground="#1f2937", spacing1=15, spacing3=8)
-        text_area.tag_configure("body", font=(font_family, 10), foreground="#374151", spacing3=6, spacing1=2)
+        # テキストタグ設定（ライトモード専用・視認性重視）
+        text_area.tag_configure("doc_title", font=(font_family, 17, "bold"), foreground="#0f172a", spacing1=4, spacing3=8)
+        text_area.tag_configure("h1", font=(font_family, 13, "bold"), foreground="#1e40af", background="#eff6ff", lmargin1=8, lmargin2=8, rmargin=8, spacing1=10, spacing3=8)
+        text_area.tag_configure("h2", font=(font_family, 11, "bold"), foreground="#111827", spacing1=14, spacing3=5)
+        text_area.tag_configure("body", font=(font_family, 10), foreground="#374151", spacing1=2, spacing3=5)
         text_area.tag_configure("bold", font=(font_family, 10, "bold"), foreground="#111827")
-        text_area.tag_configure("inline_code", font=("Consolas", 10), background="#f3f4f6", foreground="#dc2626")
-        text_area.tag_configure("bullet", font=(font_family, 10), foreground="#374151", lmargin1=24, lmargin2=38, spacing3=6, spacing1=2)
-        text_area.tag_configure("code", font=("Consolas", 10), background="#f3f4f6", foreground="#1f2937", lmargin1=20, lmargin2=20, spacing1=6, spacing3=6)
-        text_area.tag_configure("quote", font=(font_family, 10, "italic"), foreground="#4b5563", background="#f9fafb", lmargin1=24, lmargin2=24, spacing3=6)
-        text_area.tag_configure("hr", font=(font_family, 10), foreground="#d1d5db", spacing1=15, spacing3=15)
+        text_area.tag_configure("inline_code", font=("Consolas", 9), background="#f1f5f9", foreground="#b91c1c")
+        text_area.tag_configure("bullet_mark", font=(font_family, 8), foreground="#2563eb", lmargin1=10, lmargin2=28)
+        text_area.tag_configure("bullet_text", font=(font_family, 10), foreground="#374151", lmargin1=10, lmargin2=28, spacing1=2, spacing3=4)
+        text_area.tag_configure("step_num", font=(font_family, 10, "bold"), foreground="#2563eb", lmargin1=10, lmargin2=32)
+        text_area.tag_configure("step_text", font=(font_family, 10), foreground="#374151", lmargin1=10, lmargin2=32, spacing1=2, spacing3=5)
+        text_area.tag_configure("code_block", font=("Consolas", 9), background="#f1f5f9", foreground="#1e293b", lmargin1=16, lmargin2=16, rmargin=16, spacing1=3, spacing3=3)
+        text_area.tag_configure("spacer", font=(font_family, 5), spacing1=0, spacing3=0)
+        text_area.tag_configure("search_hit", background="#fef08a", foreground="#111827")
+        text_area.tag_configure("search_current", background="#f59e0b", foreground="#ffffff")
 
-        # インライン装飾の優先度を上げる（ベースのbody等に打ち勝つため）
         text_area.tag_raise("bold")
         text_area.tag_raise("inline_code")
+        text_area.tag_raise("search_hit")
+        text_area.tag_raise("search_current")
 
-        # README.mdの検索と読み込み
+        # 埋め込みウィジェット上からでもスクロールできるよう伝播させる
+        def _on_mousewheel(event):
+            if event.delta:
+                text_area.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            return "break"
+
+        def _bind_wheel_recursive(widget):
+            widget.bind("<MouseWheel>", _on_mousewheel)
+            for child in widget.winfo_children():
+                _bind_wheel_recursive(child)
+
+        # README.md の検索と読み込み
         readme_path = resource_path("README.md")
         content = ""
+        loaded_path = ""
         if os.path.exists(readme_path):
             try:
                 with open(readme_path, "r", encoding="utf-8") as f:
                     content = f.read()
+                loaded_path = readme_path
             except Exception as e:
-                content = f"README.md の読み込みに失敗しました。\n\nエラー詳細:\n{str(e)}"
+                content = f"# 読み込みエラー\n\nREADME.md の読み込みに失敗しました。\n\nエラー詳細: {str(e)}"
         else:
             fallback_dirs = [
                 os.path.dirname(os.path.abspath(__file__)),
@@ -524,74 +701,335 @@ class DailyReportCheckerApp:
                     try:
                         with open(p, "r", encoding="utf-8") as f:
                             content = f.read()
+                        loaded_path = p
                         found = True
                         break
-                    except:
+                    except Exception:
                         pass
             if not found:
-                content = "# エラー\n\nREADME.md ファイルが見つかりませんでした。\nアプリケーションパッケージに README.md が正しく同封されているか確認してください。"
+                content = "# エラー\n\nREADME.md ファイルが見つかりませんでした。\nアプリケーションに README.md が正しく同封されているか確認してください。"
 
-        # インラインマークダウンパーサー関数
-        def _insert_formatted_inline(text_widget, raw_text, base_tag):
+        def _insert_formatted_inline(raw_text, base_tag):
             parts = re.split(r'(\*\*.*?\*\*|`.*?`)', raw_text)
             for part in parts:
-                if part.startswith('**') and part.endswith('**'):
-                    text_widget.insert(tk.END, part[2:-2], ("bold", base_tag))
-                elif part.startswith('`') and part.endswith('`'):
-                    text_widget.insert(tk.END, f" {part[1:-1]} ", ("inline_code", base_tag))
+                if not part:
+                    continue
+                if part.startswith('**') and part.endswith('**') and len(part) >= 4:
+                    text_area.insert(tk.END, part[2:-2], ("bold", base_tag))
+                elif part.startswith('`') and part.endswith('`') and len(part) >= 2:
+                    text_area.insert(tk.END, f" {part[1:-1]} ", ("inline_code", base_tag))
                 else:
-                    text_widget.insert(tk.END, part, base_tag)
+                    text_area.insert(tk.END, part, base_tag)
 
-        # 行単位での簡易Markdownパーサー
-        lines = content.split('\n')
-        in_code_block = False
-        
-        for line in lines:
-            stripped = line.strip()
-            
-            # コードブロック処理
-            if stripped.startswith('```'):
-                in_code_block = not in_code_block
-                continue
-                
-            if in_code_block:
-                text_area.insert(tk.END, line + '\n', "code")
-                continue
-                
-            # 各要素のパース
-            if stripped.startswith('# '):
-                text_area.insert(tk.END, stripped[2:] + '\n', "title")
-            elif stripped.startswith('## '):
-                text_area.insert(tk.END, stripped[3:] + '\n', "h1")
-            elif stripped.startswith('### '):
-                text_area.insert(tk.END, stripped[4:] + '\n', "h2")
-            elif stripped == '---':
-                text_area.insert(tk.END, "―" * 55 + "\n", "hr")
-            elif stripped.startswith('- ') or stripped.startswith('* '):
-                bullet_text = line.split('-', 1)[1].strip() if stripped.startswith('- ') else line.split('*', 1)[1].strip()
-                text_area.insert(tk.END, "•  ", "bullet")
-                _insert_formatted_inline(text_area, bullet_text, "bullet")
-                text_area.insert(tk.END, "\n")
-            elif stripped.startswith('> '):
-                quote_text = stripped[2:]
-                text_area.insert(tk.END, "▎ ", "bold")
-                _insert_formatted_inline(text_area, quote_text, "quote")
-                text_area.insert(tk.END, "\n")
+        def _strip_inline_md(text):
+            text = re.sub(r'\*\*(.*?)\*\*', r'\1', text)
+            text = re.sub(r'`(.*?)`', r'\1', text)
+            return text.strip()
+
+        def _insert_divider(color="#e5e7eb", height=1, pad_y=10):
+            wrap = tk.Frame(text_area, bg="#ffffff", pady=pad_y)
+            line = tk.Frame(wrap, bg=color, height=height, width=600)
+            line.pack(fill=tk.X, expand=True)
+            text_area.window_create(tk.END, window=wrap, stretch=True)
+            text_area.insert(tk.END, "\n", "spacer")
+            _bind_wheel_recursive(wrap)
+
+        def _insert_callout(quote_lines):
+            joined = "\n".join(quote_lines).strip()
+            is_warning = any(k in joined for k in ["注意", "警告", "SmartScreen", "保護されました"])
+            if is_warning:
+                bg_col, border_col, title_col = "#fffbeb", "#f59e0b", "#92400e"
             else:
-                if stripped == "":
-                    text_area.insert(tk.END, "\n", "body")
+                bg_col, border_col, title_col = "#eff6ff", "#2563eb", "#1e3a8a"
+
+            outer = tk.Frame(text_area, bg="#ffffff", pady=6)
+            card = tk.Frame(outer, bg=bg_col, highlightthickness=1, highlightbackground="#fde68a" if is_warning else "#bfdbfe")
+            card.pack(fill=tk.X, expand=True)
+
+            accent = tk.Frame(card, bg=border_col, width=4)
+            accent.pack(side=tk.LEFT, fill=tk.Y)
+
+            body = tk.Frame(card, bg=bg_col, padx=14, pady=9)
+            body.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+            clean_lines = [_strip_inline_md(l) for l in quote_lines]
+            lbl = tk.Label(
+                body,
+                text="\n".join(clean_lines),
+                font=(font_family, 9),
+                bg=bg_col,
+                fg=title_col,
+                justify=tk.LEFT,
+                anchor="w",
+                wraplength=560
+            )
+            lbl.pack(fill=tk.X, anchor="w")
+
+            text_area.window_create(tk.END, window=outer, stretch=True)
+            text_area.insert(tk.END, "\n", "spacer")
+            _bind_wheel_recursive(outer)
+
+        def _insert_table(table_lines):
+            parsed_rows = []
+            for idx, line in enumerate(table_lines):
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                # セパレータ行 (| :--- | :--- |) はスキップ
+                if idx == 1 and all(re.match(r'^:?-{2,}:?$', c) for c in cells if c):
+                    continue
+                parsed_rows.append(cells)
+
+            if not parsed_rows:
+                return
+
+            num_cols = max(len(r) for r in parsed_rows)
+            outer = tk.Frame(text_area, bg="#ffffff", pady=8)
+            tbl = tk.Frame(outer, bg="#d1d5db", bd=1)
+            tbl.pack(fill=tk.X, expand=True)
+
+            for r_idx, row in enumerate(parsed_rows):
+                is_header = (r_idx == 0)
+                row_bg = "#eff6ff" if is_header else ("#ffffff" if r_idx % 2 == 1 else "#f8fafc")
+                row_fg = "#1e3a8a" if is_header else "#374151"
+                row_font = (font_family, 9, "bold") if is_header else (font_family, 9)
+
+                for c_idx in range(num_cols):
+                    cell_text = _strip_inline_md(row[c_idx]) if c_idx < len(row) else ""
+                    cell_frame = tk.Frame(tbl, bg=row_bg, padx=10, pady=7)
+                    cell_frame.grid(row=r_idx, column=c_idx, sticky="nsew", padx=(0, 1 if c_idx < num_cols - 1 else 0), pady=(0, 1 if r_idx < len(parsed_rows) - 1 else 0))
+
+                    wrap_len = 160 if (num_cols == 2 and c_idx == 0) else (390 if num_cols == 2 else 200)
+                    tk.Label(
+                        cell_frame,
+                        text=cell_text,
+                        font=row_font,
+                        bg=row_bg,
+                        fg=row_fg,
+                        justify=tk.LEFT,
+                        anchor="w",
+                        wraplength=wrap_len
+                    ).pack(fill=tk.X, anchor="w")
+
+            for c_idx in range(num_cols):
+                tbl.columnconfigure(c_idx, weight=1 if (num_cols == 2 and c_idx == 0) else 3)
+
+            text_area.window_create(tk.END, window=outer, stretch=True)
+            text_area.insert(tk.END, "\n", "spacer")
+            _bind_wheel_recursive(outer)
+
+        # Markdown 本文を描画しつつ目次リストを収集
+        toc_entries = []  # (title, mark_name)
+        lines = content.replace("\r\n", "\n").split("\n")
+        i = 0
+        in_code_block = False
+
+        while i < len(lines):
+            raw_line = lines[i]
+            stripped = raw_line.strip()
+
+            # コードブロック
+            if stripped.startswith("```"):
+                in_code_block = not in_code_block
+                i += 1
+                continue
+
+            if in_code_block:
+                text_area.insert(tk.END, raw_line + "\n", "code_block")
+                i += 1
+                continue
+
+            # 引用・コールアウトブロック（連続する > 行をまとめる）
+            if stripped.startswith("> "):
+                quote_lines = []
+                while i < len(lines) and lines[i].strip().startswith(">"):
+                    q_line = lines[i].strip()[1:].strip()
+                    quote_lines.append(q_line)
+                    i += 1
+                _insert_callout(quote_lines)
+                continue
+
+            # Markdown テーブル（連続する | 行をまとめる）
+            if stripped.startswith("|") and stripped.endswith("|"):
+                table_lines = []
+                while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                    table_lines.append(lines[i])
+                    i += 1
+                _insert_table(table_lines)
+                continue
+
+            # 見出し
+            if stripped.startswith("# "):
+                text_area.insert(tk.END, stripped[2:].strip() + "\n", "doc_title")
+                _insert_divider(color="#2563eb", height=2, pad_y=4)
+            elif stripped.startswith("## "):
+                heading_text = stripped[3:].strip()
+                mark_name = f"sec_{len(toc_entries)}"
+                text_area.mark_set(mark_name, tk.END)
+                text_area.mark_gravity(mark_name, tk.LEFT)
+                toc_entries.append((heading_text, mark_name))
+                text_area.insert(tk.END, f"▌  {heading_text}\n", "h1")
+            elif stripped.startswith("### "):
+                text_area.insert(tk.END, stripped[4:].strip() + "\n", "h2")
+            elif stripped == "---":
+                _insert_divider(color="#e5e7eb", height=1, pad_y=12)
+            elif stripped.startswith("- ") or stripped.startswith("* "):
+                bullet_text = stripped[2:].strip()
+                text_area.insert(tk.END, "  ●  ", "bullet_mark")
+                _insert_formatted_inline(bullet_text, "bullet_text")
+                text_area.insert(tk.END, "\n", "spacer")
+            elif re.match(r"^\d+\.\s+", stripped):
+                m = re.match(r"^(\d+)\.\s+(.*)$", stripped)
+                step_no, step_body = m.group(1), m.group(2)
+                text_area.insert(tk.END, f"  {step_no}.  ", "step_num")
+                _insert_formatted_inline(step_body, "step_text")
+                text_area.insert(tk.END, "\n", "spacer")
+            elif stripped == "":
+                text_area.insert(tk.END, "\n", "spacer")
+            else:
+                _insert_formatted_inline(stripped, "body")
+                text_area.insert(tk.END, "\n", "spacer")
+
+            i += 1
+
+        text_area.config(state=tk.DISABLED)
+
+        # ==========================================
+        # 目次ボタンの生成とセクションジャンプ機能
+        # ==========================================
+        toc_buttons = []
+
+        def _set_active_toc(active_idx):
+            for idx, btn in enumerate(toc_buttons):
+                if idx == active_idx:
+                    btn.config(bg="#eff6ff", fg="#1d4ed8", font=(font_family, 9, "bold"))
                 else:
-                    _insert_formatted_inline(text_area, line, "body")
-                    text_area.insert(tk.END, "\n")
+                    btn.config(bg="#ffffff", fg="#374151", font=(font_family, 9))
 
-        text_area.config(state=tk.DISABLED) # 読込専用に設定
+        def _jump_to_section(mark_name, idx):
+            text_area.see(mark_name)
+            # 先頭付近に来るように微調整
+            try:
+                line_idx = text_area.index(mark_name)
+                text_area.yview(line_idx)
+            except Exception:
+                pass
+            _set_active_toc(idx)
 
-        # ボタンコンテナ (余白をしっかりと確保したモダンな配置)
-        btn_frame = ttk.Frame(popup, padding=(0, 0, 0, 15))
-        btn_frame.pack(side=tk.BOTTOM, fill=tk.X)
-        
-        close_btn = ttk.Button(btn_frame, text="閉じる", width=15, command=popup.destroy)
-        close_btn.pack()
+        if toc_entries:
+            for idx, (title_text, mark_name) in enumerate(toc_entries):
+                btn = tk.Button(
+                    toc_container,
+                    text=title_text,
+                    font=(font_family, 9),
+                    bg="#ffffff",
+                    fg="#374151",
+                    activebackground="#eff6ff",
+                    activeforeground="#1d4ed8",
+                    relief=tk.FLAT,
+                    anchor="w",
+                    justify=tk.LEFT,
+                    wraplength=192,
+                    padx=10,
+                    pady=7,
+                    cursor="hand2",
+                    command=lambda m=mark_name, n=idx: _jump_to_section(m, n)
+                )
+                btn.pack(fill=tk.X, pady=2)
+                toc_buttons.append(btn)
+            _set_active_toc(0)
+        else:
+            tk.Label(
+                toc_container,
+                text="見出しはありません",
+                font=(font_family, 9),
+                bg="#ffffff",
+                fg="#9ca3af"
+            ).pack(anchor="w", padx=8, pady=8)
+
+        # ==========================================
+        # ヘルプ内検索機能（ハイライト & 次へジャンプ）
+        # ==========================================
+        search_state = {"matches": [], "index": -1}
+
+        def _clear_search():
+            text_area.tag_remove("search_hit", "1.0", tk.END)
+            text_area.tag_remove("search_current", "1.0", tk.END)
+            search_state["matches"] = []
+            search_state["index"] = -1
+            search_count_lbl.config(text="")
+
+        def _run_search(advance=False):
+            keyword = search_var.get().strip()
+            if not keyword:
+                _clear_search()
+                return
+
+            if advance and search_state["matches"]:
+                old_start, old_end = search_state["matches"][search_state["index"]]
+                text_area.tag_remove("search_current", old_start, old_end)
+                search_state["index"] = (search_state["index"] + 1) % len(search_state["matches"])
+            else:
+                text_area.tag_remove("search_hit", "1.0", tk.END)
+                text_area.tag_remove("search_current", "1.0", tk.END)
+                matches = []
+                start_pos = "1.0"
+                while True:
+                    pos = text_area.search(keyword, start_pos, stopindex=tk.END, nocase=True)
+                    if not pos:
+                        break
+                    end_pos = f"{pos}+{len(keyword)}c"
+                    text_area.tag_add("search_hit", pos, end_pos)
+                    matches.append((pos, end_pos))
+                    start_pos = end_pos
+                search_state["matches"] = matches
+                search_state["index"] = 0 if matches else -1
+
+            if search_state["matches"]:
+                cur_start, cur_end = search_state["matches"][search_state["index"]]
+                text_area.tag_add("search_current", cur_start, cur_end)
+                text_area.see(cur_start)
+                search_count_lbl.config(
+                    text=f"{search_state['index'] + 1} / {len(search_state['matches'])} 件",
+                    fg="#1d4ed8"
+                )
+            else:
+                search_count_lbl.config(text="一致なし", fg="#dc2626")
+
+        ttk.Button(toolbar, text="次を検索", width=10, command=lambda: _run_search(advance=True)).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(toolbar, text="クリア", width=7, command=lambda: (search_var.set(""), _clear_search())).pack(side=tk.LEFT, padx=(0, 10))
+        search_count_lbl.pack(side=tk.LEFT)
+        search_entry.bind("<Return>", lambda e: _run_search(advance=True))
+        search_entry.bind("<KeyRelease>", lambda e: _run_search(advance=False) if e.keysym not in ("Return", "Shift_L", "Shift_R", "Control_L", "Control_R") else None)
+
+        ttk.Button(
+            toolbar,
+            text="▲ 先頭へ戻る",
+            command=lambda: (text_area.yview_moveto(0), _set_active_toc(0) if toc_buttons else None)
+        ).pack(side=tk.RIGHT)
+
+        # ==========================================
+        # フッター
+        # ==========================================
+        footer = tk.Frame(popup, bg="#f3f4f6", padx=16, pady=10)
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+
+        info_text = f"参照ファイル: {os.path.basename(loaded_path)}" if loaded_path else "CheckDailyReports ヘルプ"
+        tk.Label(footer, text=info_text, font=(font_family, 8), bg="#f3f4f6", fg="#6b7280").pack(side=tk.LEFT, pady=(6, 0))
+
+        close_btn = tk.Button(
+            footer,
+            text="閉じる",
+            font=(font_family, 10, "bold"),
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            padx=24,
+            pady=6,
+            cursor="hand2",
+            command=popup.destroy
+        )
+        close_btn.pack(side=tk.RIGHT)
 
     def _col_to_index(self, col_str):
         try:
@@ -624,6 +1062,12 @@ class DailyReportCheckerApp:
                             self.folder_listbox.insert(tk.END, d)
                             
                     self.template_file.set(data.get("template_file", ""))
+                    auto_today = bool(data.get("auto_today_ym", True))
+                    self.auto_today_ym_var.set(auto_today)
+                    if auto_today:
+                        self._set_filename_filter_today_ym()
+                    else:
+                        self.filename_filter_var.set(data.get("filename_filter", ""))
 
                     # チェック有効/無効設定の復元（互換性のためにデフォルトTrue）
                     self.cfg_check_smart_scan.set(data.get("check_smart_scan", True))
@@ -635,6 +1079,9 @@ class DailyReportCheckerApp:
                     
                     # 勤務時間単位の倍数をロード（無い場合はデフォルト "60"）
                     self.cfg_time_multiple_val.set(data.get("time_multiple_val", "60"))
+            elif self.auto_today_ym_var.get():
+                # 初回起動時(設定ファイル未作成時)もデフォルトONに従って現在の年月を設定
+                self._set_filename_filter_today_ym()
         except Exception as e:
             print(f"Failed to load config: {e}")
 
@@ -650,6 +1097,8 @@ class DailyReportCheckerApp:
             data = {
                 "target_dir": target_dirs,
                 "template_file": self.template_file.get(),
+                "filename_filter": self.filename_filter_var.get().strip(),
+                "auto_today_ym": self.auto_today_ym_var.get(),
                 "check_smart_scan": self.cfg_check_smart_scan.get(),
                 "check_mng_no": self.cfg_check_mng_no.get(),
                 "check_code_integrity": self.cfg_check_code_integrity.get(),
@@ -742,15 +1191,11 @@ class DailyReportCheckerApp:
             'tot': self._col_to_index(self.tot_col_var.get())
         }
 
-        # テンプレートファイルの確認と読み込み (テンプレート書き換えチェックが有効な場合のみ)
+        # テンプレートファイルの存在確認のみ先に行う (実際の読み込みはバックグラウンドスレッドで実施)
         temp_file_path = self.template_file.get().strip()
         if temp_file_path and self.cfg_check_template_compare.get():
             if not os.path.exists(temp_file_path):
                 messagebox.showerror("エラー", "指定された基準テンプレートファイルが存在しません。")
-                return
-            self.status_label.config(text="基準テンプレートファイルを解析中...")
-            if not self._load_template_data(temp_file_path):
-                messagebox.showerror("エラー", "基準テンプレートファイルの読み込みに失敗しました。xlsx形式であることを確認してください。")
                 return
         else:
             self.template_cache = {} # クリア
@@ -760,6 +1205,8 @@ class DailyReportCheckerApp:
         self.start_btn.config(state=tk.DISABLED, bg="#9ca3af")
         self.stop_btn.config(state=tk.NORMAL, bg=self.accent_color)
         self.settings_btn.config(state=tk.DISABLED)
+        self.progress_bar["value"] = 0
+        self.status_label.config(text="チェックを準備中...")
         
         # リストとフィルターの初期化
         for item in self.tree.get_children():
@@ -770,55 +1217,212 @@ class DailyReportCheckerApp:
         self.filter_type_var.set("すべて")
         self.filter_keyword_var.set("")
 
-        # スレッド起動 (展開されたリストを渡す)
-        thread = threading.Thread(target=self._run_checker, args=(targets, start_row_val, end_row_val, cols_info), daemon=True)
+        # スレッド起動前にメインスレッド側でフィルター文字列を取得
+        filename_filter_raw = self.filename_filter_var.get().strip()
+
+        # スレッド起動 (展開されたリストとテンプレートパス・ファイル名フィルターを渡す)
+        thread = threading.Thread(
+            target=self._run_checker,
+            args=(targets, start_row_val, end_row_val, cols_info, temp_file_path, filename_filter_raw),
+            daemon=True
+        )
         thread.start()
+
+    def _set_filename_filter_today_ym(self):
+        """ファイル名フィルターに現在の年月(YYYY-MM形式)を設定する"""
+        self.filename_filter_var.set(datetime.now().strftime("%Y-%m"))
+
+    def _set_filename_filter_prev_ym(self):
+        """ファイル名フィルターを1か月前の年月(YYYY-MM形式)にする(連打でさらに遡る)"""
+        current_text = self.filename_filter_var.get().strip()
+        match = re.match(r"^(\d{4})-(\d{2})$", current_text)
+        if match:
+            base_year = int(match.group(1))
+            base_month = int(match.group(2))
+            if not (1 <= base_month <= 12):
+                now = datetime.now()
+                base_year, base_month = now.year, now.month
+        else:
+            now = datetime.now()
+            base_year, base_month = now.year, now.month
+
+        if base_month == 1:
+            prev_year, prev_month = base_year - 1, 12
+        else:
+            prev_year, prev_month = base_year, base_month - 1
+        self.filename_filter_var.set(f"{prev_year:04d}-{prev_month:02d}")
+
+    def _parse_filename_keywords(self, raw_filter):
+        """カンマ区切り(半角/全角)のファイル名フィルター文字列をキーワードリストへ変換する"""
+        if not raw_filter:
+            return []
+        normalized = raw_filter.replace("、", ",").replace("，", ",")
+        return [kw.strip().lower() for kw in normalized.split(",") if kw.strip()]
+
+    def _matches_filename_filter(self, filename, keywords):
+        """ファイル名(拡張子を除く)に指定キーワードのいずれかが含まれるか判定する(未指定なら常にTrue)"""
+        if not keywords:
+            return True
+        stem_lower = os.path.splitext(filename)[0].lower()
+        return any(kw in stem_lower for kw in keywords)
+
+    def _has_excel_lock_file(self, filepath):
+        """同じフォルダにExcelのロックファイル(~$ファイル名)が存在するか確認する"""
+        try:
+            dirpath = os.path.dirname(filepath)
+            basename = os.path.basename(filepath)
+            lock_path = os.path.join(dirpath, f"~${basename}")
+            return os.path.exists(lock_path)
+        except Exception:
+            return False
+
+    def _read_file_bytes_with_timeout(self, filepath, timeout_sec=None, retry_count=None):
+        """
+        ファイルを安全にメモリ(bytes)へ一括読み込みする。
+        他のユーザーがExcelで開いている・同期中・ネットワーク遅延等でブロックした場合に
+        タイムアウトおよび中止要求を検知してハングを防ぐ。
+        """
+        if timeout_sec is None:
+            timeout_sec = self.FILE_READ_TIMEOUT_SEC
+        if retry_count is None:
+            retry_count = self.FILE_READ_RETRY_COUNT
+
+        last_exc = None
+        for attempt in range(retry_count + 1):
+            if self.cancel_requested:
+                raise FileReadCancelledError("処理が中止されました。")
+
+            result = {"data": None, "error": None}
+            done_event = threading.Event()
+
+            def _reader():
+                try:
+                    with open(filepath, "rb") as f:
+                        result["data"] = f.read()
+                except Exception as e:
+                    result["error"] = e
+                finally:
+                    done_event.set()
+
+            reader_thread = threading.Thread(target=_reader, daemon=True)
+            reader_thread.start()
+
+            deadline = time.monotonic() + timeout_sec
+            while not done_event.is_set():
+                if self.cancel_requested:
+                    raise FileReadCancelledError("処理が中止されました。")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FileReadTimeoutError(
+                        f"ファイルの読み込みが {int(timeout_sec)} 秒以内に完了しませんでした。"
+                    )
+                done_event.wait(timeout=min(0.1, remaining))
+
+            if result["error"] is None:
+                return result["data"]
+
+            last_exc = result["error"]
+            # 保存瞬間などの一時的なロック競合(PermissionError / OSError)のみ短時間待ってリトライ
+            if isinstance(last_exc, (PermissionError, OSError)) and attempt < retry_count:
+                wait_deadline = time.monotonic() + self.FILE_READ_RETRY_WAIT_SEC
+                while time.monotonic() < wait_deadline:
+                    if self.cancel_requested:
+                        raise FileReadCancelledError("処理が中止されました。")
+                    time.sleep(0.05)
+                continue
+            raise last_exc
+
+        if last_exc is not None:
+            raise last_exc
+        raise OSError("ファイルの読み込みに失敗しました。")
 
     def _load_template_data(self, temp_file_path):
         """基準テンプレートExcelファイルの全内容（数式は数式文字列のまま）をメモリに読み込んで保持する"""
         self.template_cache = {}
         ext = os.path.splitext(temp_file_path)[1].lower()
+        if ext not in (".xlsx", ".xlsm"):
+            return False, "基準テンプレートファイルは .xlsx または .xlsm 形式を指定してください。"
+
+        wb = None
         try:
-            if ext in (".xlsx", ".xlsm"):
-                # xlsx / xlsm は data_only=False にして数式文字列（=LOOKUP(...)など）を直接テンプレートとしてロードする
-                wb = openpyxl.load_workbook(temp_file_path, read_only=True, data_only=False)
-                for sheet_name in wb.sheetnames:
-                    if not self._should_check_sheet(sheet_name):
-                        continue
-                    sheet = wb[sheet_name]
-                    self.template_cache[sheet_name] = []
-                    for row in sheet.iter_rows(values_only=True):
-                        row_data = [self._get_clean_value(cell) for cell in row]
-                        self.template_cache[sheet_name].append(row_data)
-                wb.close()
-                return True
-            else:
-                return False
+            file_bytes = self._read_file_bytes_with_timeout(temp_file_path)
+            # xlsx / xlsm は data_only=False にして数式文字列（=LOOKUP(...)など）を直接テンプレートとしてロードする
+            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=False)
+            for sheet_name in wb.sheetnames:
+                if self.cancel_requested:
+                    raise FileReadCancelledError("処理が中止されました。")
+                if not self._should_check_sheet(sheet_name):
+                    continue
+                sheet = wb[sheet_name]
+                self.template_cache[sheet_name] = []
+                for row in sheet.iter_rows(values_only=True):
+                    row_data = [self._get_clean_value(cell) for cell in row]
+                    self.template_cache[sheet_name].append(row_data)
+            return True, ""
+        except FileReadCancelledError:
+            return False, "__CANCELLED__"
+        except FileReadTimeoutError:
+            return False, "基準テンプレートファイルの読み込みがタイムアウトしました。他のユーザーがファイルを開いているか、同期処理中の可能性があります。"
+        except PermissionError as e:
+            return False, f"基準テンプレートファイルにアクセスできませんでした。他のユーザーが開いている可能性があります。\n(詳細: {str(e)})"
         except Exception as e:
             print(f"Template load error: {e}")
-            return False
+            return False, f"基準テンプレートファイルの読み込みに失敗しました。xlsx/xlsm形式であることを確認してください。\n(詳細: {str(e)})"
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
-    def _run_checker(self, targets, start_row_val, end_row_val, cols_info):
+    def _run_checker(self, targets, start_row_val, end_row_val, cols_info, temp_file_path="", filename_filter_raw=""):
+        # 基準テンプレートの読み込み (バックグラウンドスレッドで安全に実施)
+        if temp_file_path and self.cfg_check_template_compare.get():
+            self.root.after(0, self._update_progress, 0, "基準テンプレートファイルを解析中...")
+            ok, err_msg = self._load_template_data(temp_file_path)
+            if not ok:
+                if err_msg == "__CANCELLED__" or self.cancel_requested:
+                    self.root.after(0, self._finish_checker, 0, "チェックを中止しました。")
+                else:
+                    self.root.after(0, self._finish_checker_with_error, err_msg)
+                return
+
+        self.root.after(0, self._update_progress, 0, "対象フォルダ内のExcelファイルを検索中...")
         valid_extensions = (".xlsx", ".xlsm")
+        filter_keywords = self._parse_filename_keywords(filename_filter_raw)
         files_to_check = []
         
         # 登録されたすべてのフォルダを探索
         for t in targets:
+            if self.cancel_requested:
+                break
             if os.path.exists(t):
                 for root_path, _, files in os.walk(t):
+                    if self.cancel_requested:
+                        break
                     for file in files:
                         if file.lower().endswith(valid_extensions) and not file.startswith("~$"):
-                            files_to_check.append(os.path.join(root_path, file))
+                            if self._matches_filename_filter(file, filter_keywords):
+                                files_to_check.append(os.path.join(root_path, file))
+
+        if self.cancel_requested:
+            self.root.after(0, self._finish_checker, 0, "チェックを中止しました。")
+            return
 
         # ファイル重複を排除
         files_to_check = list(dict.fromkeys(files_to_check))
 
         total_files = len(files_to_check)
         if total_files == 0:
-            self.root.after(0, self._finish_checker, 0, "対象のExcelファイル(xlsx/xlsm)が見つかりませんでした。")
+            if filter_keywords:
+                empty_msg = f"ファイル名フィルター「{filename_filter_raw}」に一致するExcelファイル(xlsx/xlsm)が見つかりませんでした。"
+            else:
+                empty_msg = "対象のExcelファイル(xlsx/xlsm)が見つかりませんでした。"
+            self.root.after(0, self._finish_checker, 0, empty_msg)
             return
 
         errors_found = 0
+        skipped_files = 0
         for i, filepath in enumerate(files_to_check):
             if self.cancel_requested:
                 break
@@ -840,11 +1444,23 @@ class DailyReportCheckerApp:
 
             # チェック実施
             errors = self._check_excel_file(filepath, start_row_val, end_row_val, cols_info)
+            if self.cancel_requested:
+                break
             if errors:
+                if any(err.get("type") == "読込スキップ" for err in errors):
+                    skipped_files += 1
                 errors_found += len(errors)
                 self.root.after(0, self._add_errors_to_list, filepath, errors)
 
-        msg = "チェックを中止しました。" if self.cancel_requested else f"チェック完了。全 {total_files} ファイル中 {errors_found} 件のエラーを検出しました。"
+        if self.cancel_requested:
+            msg = "チェックを中止しました。"
+        elif skipped_files > 0:
+            msg = (
+                f"チェック完了。全 {total_files} ファイル中 {errors_found} 件のエラーを検出しました"
+                f"（うち {skipped_files} ファイルは他ユーザー使用中またはタイムアウトのためスキップ）。"
+            )
+        else:
+            msg = f"チェック完了。全 {total_files} ファイル中 {errors_found} 件のエラーを検出しました。"
         self.root.after(0, self._finish_checker, errors_found, msg)
 
     def _update_progress(self, percent, text):
@@ -941,9 +1557,18 @@ class DailyReportCheckerApp:
         if self.cancel_requested:
             messagebox.showinfo("中止", "処理を中断しました。")
         elif errors_found > 0:
-            messagebox.showwarning("チェック完了", f"入力ミスが {errors_found} 件検出されました。リストを確認してください。")
+            messagebox.showwarning("チェック完了", f"入力ミスまたは読込エラーが {errors_found} 件検出されました。リストを確認してください。")
         else:
             messagebox.showinfo("チェック完了", "入力ミスは検出されませんでした。")
+
+    def _finish_checker_with_error(self, error_message):
+        self.is_processing = False
+        self.progress_bar["value"] = 0
+        self.status_label.config(text="エラーによりチェックを中断しました。")
+        self.start_btn.config(state=tk.NORMAL, bg=self.primary_color)
+        self.stop_btn.config(state=tk.DISABLED, bg="#9ca3af")
+        self.settings_btn.config(state=tk.NORMAL)
+        messagebox.showerror("エラー", error_message)
 
     def _show_detail_popup(self, event):
         selected_item = self.tree.selection()
@@ -1110,49 +1735,113 @@ class DailyReportCheckerApp:
         try:
             if ext in (".xlsx", ".xlsm"):
                 errors.extend(self._parse_xlsx_xlsm(filepath, start_row_val, end_row_val, cols_info))
+        except FileReadCancelledError:
+            return []
+        except FileReadTimeoutError:
+            has_lock = self._has_excel_lock_file(filepath)
+            timeout_sec = int(self.FILE_READ_TIMEOUT_SEC)
+            if has_lock:
+                detail = (
+                    f"他のユーザーがExcelで開いているため、ファイルの読み込みがタイムアウトしました（{timeout_sec}秒）。"
+                    "ファイルを閉じてから再チェックしてください。"
+                )
+            else:
+                detail = (
+                    f"ファイルの読み込みがタイムアウトしました（{timeout_sec}秒）。"
+                    "他のユーザーが開いているか、ネットワーク／クラウド同期処理中の可能性があります。"
+                )
+            errors.append({
+                "sheet": "ファイル全体",
+                "cell": "N/A",
+                "type": "読込スキップ",
+                "detail": detail
+            })
+        except PermissionError as e:
+            errors.append({
+                "sheet": "ファイル全体",
+                "cell": "N/A",
+                "type": "読込スキップ",
+                "detail": (
+                    "他のユーザーがファイルを開いているか、アクセス権限がないため読み込めませんでした。"
+                    f"ファイルを閉じてから再チェックしてください。 (詳細: {str(e)})"
+                )
+            })
         except Exception as e:
+            has_lock = self._has_excel_lock_file(filepath)
+            lock_note = " 他のユーザーが編集中・保存中の可能性があります。" if has_lock else ""
             errors.append({
                 "sheet": "ファイル全体",
                 "cell": "N/A",
                 "type": "読込失敗",
-                "detail": f"Excelファイルを開くことができませんでした。破損またはパスワード保護の可能性があります。 (エラー: {str(e)})"
+                "detail": f"Excelファイルを開くことができませんでした。破損またはパスワード保護の可能性があります。{lock_note} (エラー: {str(e)})"
             })
         return errors
 
     def _parse_xlsx_xlsm(self, filepath, start_row_val, end_row_val, cols_info):
         errors = []
-        # 日報ロジックチェックは data_only=True で実施
-        wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
-        for sheet_name in wb.sheetnames:
-            sheet = wb[sheet_name]
-            
-            if sheet.max_row is None or sheet.max_row == 0:
-                continue
+        # ネットワーク／クラウドドライブ上のファイルを直接開き続けず、タイムアウト付きでメモリへ一括読み込みする
+        file_bytes = self._read_file_bytes_with_timeout(filepath)
+
+        wb = None
+        wb_formula = None
+        try:
+            # 日報ロジックチェックは data_only=True で実施
+            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+
+            # 基準テンプレート比較が必要なシートがある場合は、メモリ上の同じバイト列から1回だけ数式用ブックを開く
+            need_template_compare = (
+                self.cfg_check_template_compare.get()
+                and bool(self.template_cache)
+                and any(
+                    self._should_check_sheet(s) and s in self.template_cache
+                    for s in wb.sheetnames
+                )
+            )
+            if need_template_compare:
+                wb_formula = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=False)
+
+            for sheet_name in wb.sheetnames:
+                if self.cancel_requested:
+                    break
+
+                sheet = wb[sheet_name]
                 
-            if not self._should_check_sheet(sheet_name):
-                continue
+                if sheet.max_row is None or sheet.max_row == 0:
+                    continue
+                    
+                if not self._should_check_sheet(sheet_name):
+                    continue
 
-            # 1. 氏名・日付等のスマートスキャンチェック
-            if self.cfg_check_smart_scan.get():
-                self._scan_sheet_data_xlsx(sheet, sheet_name, errors)
+                # 1. 氏名・日付等のスマートスキャンチェック
+                if self.cfg_check_smart_scan.get():
+                    self._scan_sheet_data_xlsx(sheet, sheet_name, errors)
 
-            # 2. & 3. 管理No・コードの未入力整合性検証
-            if self.cfg_check_mng_no.get() or self.cfg_check_code_integrity.get():
-                self._check_code_integrity_xlsx(sheet, sheet_name, errors, start_row_val, end_row_val, cols_info)
+                # 2. & 3. 管理No・コードの未入力整合性検証
+                if self.cfg_check_mng_no.get() or self.cfg_check_code_integrity.get():
+                    self._check_code_integrity_xlsx(sheet, sheet_name, errors, start_row_val, end_row_val, cols_info)
 
-            # 5. 時間単位チェック (倍数可変)
-            if self.cfg_check_time_multiples.get():
-                self._check_time_multiples_xlsx(sheet, sheet_name, errors)
+                # 5. 時間単位チェック (倍数可変)
+                if self.cfg_check_time_multiples.get():
+                    self._check_time_multiples_xlsx(sheet, sheet_name, errors)
 
-            # 4. 数値フォーマットチェック (空白か数値以外の検証)
-            if self.cfg_check_numeric_format.get():
-                self._check_numeric_format_xlsx(sheet, sheet_name, errors, start_row_val, end_row_val, cols_info)
-            
-            # 6. 基準テンプレート比較
-            if self.cfg_check_template_compare.get() and sheet_name in self.template_cache:
-                self._compare_with_template_xlsx(sheet_name, errors, start_row_val, end_row_val, cols_info, filepath)
-            
-        wb.close()
+                # 4. 数値フォーマットチェック (空白か数値以外の検証)
+                if self.cfg_check_numeric_format.get():
+                    self._check_numeric_format_xlsx(sheet, sheet_name, errors, start_row_val, end_row_val, cols_info)
+                
+                # 6. 基準テンプレート比較
+                if wb_formula is not None and sheet_name in self.template_cache:
+                    self._compare_with_template_xlsx(wb_formula, sheet_name, errors, start_row_val, end_row_val, cols_info)
+        finally:
+            if wb_formula is not None:
+                try:
+                    wb_formula.close()
+                except Exception:
+                    pass
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
         return errors
 
     # ------------------------------------------
@@ -1269,17 +1958,13 @@ class DailyReportCheckerApp:
             
         return False
 
-    def _compare_with_template_xlsx(self, sheet_name, errors, start_row_val, end_row_val, cols_info, filepath):
+    def _compare_with_template_xlsx(self, wb_formula, sheet_name, errors, start_row_val, end_row_val, cols_info):
         temp_data = self.template_cache[sheet_name]
         
-        # 突き合わせ側は data_only=False で数式（=LOOKUP(...)等）を取得する
-        wb_formula = openpyxl.load_workbook(filepath, read_only=True, data_only=False)
         if sheet_name not in wb_formula.sheetnames:
-            wb_formula.close()
             return
         sheet_formula = wb_formula[sheet_name]
         rows_formula = list(sheet_formula.iter_rows(values_only=True))
-        wb_formula.close()
         
         nrows = len(rows_formula)
         
@@ -1459,8 +2144,23 @@ class DailyReportCheckerApp:
     # ------------------------------------------
     # 汎用スマートスキャンルールエンジン
     # ------------------------------------------
+    def _get_cell_from_rows(self, sheet_rows, r, c):
+        """1-indexed の (r, c) に対応するセル値をメモリ上の2次元リストから安全に取得する"""
+        if r < 1 or c < 1 or r > len(sheet_rows):
+            return None
+        row = sheet_rows[r - 1]
+        if c > len(row):
+            return None
+        return row[c - 1]
+
     def _scan_sheet_data_xlsx(self, sheet, sheet_name, errors):
-        for r_idx, row in enumerate(sheet.iter_rows(max_row=200, max_col=50, values_only=True), start=1):
+        # read_only シートに対する sheet.cell() の繰り返し呼び出し(毎回XML再パースによるフリーズ)を
+        # 防ぐため、必要範囲を一度だけメモリへ展開してから走査する
+        sheet_rows = list(sheet.iter_rows(max_row=250, max_col=50, values_only=True))
+        scan_limit = min(200, len(sheet_rows))
+
+        for r_idx in range(1, scan_limit + 1):
+            row = sheet_rows[r_idx - 1]
             for c_idx, cell_val in enumerate(row, start=1):
                 if cell_val is None or not isinstance(cell_val, str):
                     continue
@@ -1468,22 +2168,22 @@ class DailyReportCheckerApp:
                 clean_val = cell_val.replace(" ", "").replace("　", "")
                 
                 if any(k in clean_val for k in ["氏名", "担当者", "名前", "記述者", "作成者"]) and "印" not in clean_val:
-                    self._validate_neighbor_xlsx(sheet, sheet_name, r_idx, c_idx, "氏名", errors)
+                    self._validate_neighbor_xlsx(sheet_rows, sheet_name, r_idx, c_idx, "氏名", errors)
 
                 if any(k in clean_val for k in ["日付", "年月日", "作成日", "報告日"]):
-                    self._validate_neighbor_xlsx(sheet, sheet_name, r_idx, c_idx, "日付", errors)
+                    self._validate_neighbor_xlsx(sheet_rows, sheet_name, r_idx, c_idx, "日付", errors)
 
                 if any(k == clean_val for k in ["時間", "工数", "作業時間", "h", "H"]):
-                    self._validate_table_column_xlsx(sheet, sheet_name, r_idx, c_idx, errors)
+                    self._validate_table_column_xlsx(sheet_rows, sheet_name, r_idx, c_idx, errors)
 
-    def _validate_neighbor_xlsx(self, sheet, sheet_name, r, c, item_type, errors):
+    def _validate_neighbor_xlsx(self, sheet_rows, sheet_name, r, c, item_type, errors):
         candidates = []
         candidates.append((r, c + 1, "右隣"))
         candidates.append((r + 1, c, "下"))
 
         validated = False
         for target_r, target_c, direction in candidates:
-            val = sheet.cell(row=target_r, column=target_c).value
+            val = self._get_cell_from_rows(sheet_rows, target_r, target_c)
             if val is not None and str(val).strip() != "":
                 val_str = str(val).strip()
                 cell_pos_str = f"{openpyxl.utils.get_column_letter(target_c)}{target_r}"
@@ -1511,18 +2211,19 @@ class DailyReportCheckerApp:
                 "detail": f"「{item_type}」セルの周辺（右隣または下）に有効なデータが入力されていません。"
             })
 
-    def _validate_table_column_xlsx(self, sheet, sheet_name, header_r, header_c, errors):
+    def _validate_table_column_xlsx(self, sheet_rows, sheet_name, header_r, header_c, errors):
         consecutive_empty = 0
         r = header_r + 1
+        max_rows = len(sheet_rows)
         
-        while consecutive_empty < 3:
-            val = sheet.cell(row=r, column=header_c).value
+        while consecutive_empty < 3 and r <= max_rows:
+            val = self._get_cell_from_rows(sheet_rows, r, header_c)
             cell_pos_str = f"{openpyxl.utils.get_column_letter(header_c)}{r}"
             
             other_data_filled = False
             for col_idx in range(1, 20):
                 if col_idx != header_c:
-                    other_val = sheet.cell(row=r, column=col_idx).value
+                    other_val = self._get_cell_from_rows(sheet_rows, r, col_idx)
                     if other_val is not None and str(other_val).strip() != "":
                         other_data_filled = True
                         break
