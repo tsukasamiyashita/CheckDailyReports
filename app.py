@@ -595,7 +595,7 @@ class DailyReportCheckerApp:
         _, list_header, list_body = self._create_section_card(
             main_frame,
             "3. チェック結果一覧 (エラー検出箇所)",
-            right_hint="ダブルクリックで詳細 / 右クリックでファイル・フォルダを開く / 見出しクリックで並べ替え",
+            right_hint="「開く ↗」クリックで該当セルを選択してExcel起動 / ダブルクリックで詳細 / 右クリックで操作",
             expand=True,
             body_padx=12,
             body_pady=8
@@ -650,7 +650,7 @@ class DailyReportCheckerApp:
         scroll_y = ttk.Scrollbar(tree_container, orient=tk.VERTICAL)
         scroll_x = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL)
 
-        cols = ("file_path", "sheet_name", "cell_pos", "error_type", "detail")
+        cols = ("open_action", "file_path", "sheet_name", "cell_pos", "error_type", "detail")
         self.tree = ttk.Treeview(
             tree_container, 
             columns=cols, 
@@ -674,15 +674,18 @@ class DailyReportCheckerApp:
         # カラムヘッダー（クリックで昇順・降順ソート対応）
         self._update_tree_headings()
 
-        # カラム幅調整（見やすくゆとりを持たせた幅）
-        self.tree.column("file_path", width=240, minwidth=150, anchor="w", stretch=False)
-        self.tree.column("sheet_name", width=115, minwidth=85, anchor="center", stretch=False)
-        self.tree.column("cell_pos", width=85, minwidth=70, anchor="center", stretch=False)
-        self.tree.column("error_type", width=190, minwidth=130, anchor="center", stretch=False)
-        self.tree.column("detail", width=520, minwidth=260, anchor="w", stretch=True)
+        # カラム幅調整（先頭に「開く ↗」操作列を配置し、他の列も見やすくゆとりを持たせる）
+        self.tree.column("open_action", width=80, minwidth=72, anchor="center", stretch=False)
+        self.tree.column("file_path", width=230, minwidth=140, anchor="w", stretch=False)
+        self.tree.column("sheet_name", width=110, minwidth=80, anchor="center", stretch=False)
+        self.tree.column("cell_pos", width=85, minwidth=68, anchor="center", stretch=False)
+        self.tree.column("error_type", width=185, minwidth=125, anchor="center", stretch=False)
+        self.tree.column("detail", width=500, minwidth=240, anchor="w", stretch=True)
 
-        # ダブルクリック（詳細表示）＆ 右クリック（コンテキストメニュー）
-        self.tree.bind("<Double-1>", self._show_detail_popup)
+        # 操作イベント（「開く ↗」ワンクリック起動 / ホバーカーソル / ダブルクリック詳細 / 右クリックメニュー）
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_click_release)
+        self.tree.bind("<Motion>", self._on_tree_motion)
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<Button-3>", self._show_tree_context_menu)
 
         self._update_check_summary()
@@ -1362,7 +1365,7 @@ class DailyReportCheckerApp:
     def _col_to_index(self, col_str):
         try:
             return column_index_from_string(col_str.upper().strip()) - 1
-        except:
+        except Exception:
             return -1
 
     def _load_config(self):
@@ -1841,14 +1844,19 @@ class DailyReportCheckerApp:
             self.root.after(0, self._finish_checker, 0, empty_msg, self._format_elapsed(start_time))
             return
 
-        # 相対表示名のマップを事前作成
+        # 相対表示名のマップを事前作成（前方一致の誤判定を防ぐため commonpath で厳密判定）
         rel_name_map = {}
+        norm_targets = [(t, os.path.normcase(os.path.abspath(t))) for t in targets]
         for fp in files_to_check:
             rel_name = os.path.basename(fp)
-            for t in targets:
-                if fp.startswith(t):
-                    rel_name = os.path.relpath(fp, t)
-                    break
+            fp_norm = os.path.normcase(os.path.abspath(fp))
+            for raw_t, norm_t in norm_targets:
+                try:
+                    if os.path.commonpath([fp_norm, norm_t]) == norm_t:
+                        rel_name = os.path.relpath(fp, raw_t)
+                        break
+                except ValueError:
+                    continue
             rel_name_map[fp] = rel_name
 
         errors_found = 0
@@ -1996,7 +2004,7 @@ class DailyReportCheckerApp:
         return True
 
     def _insert_to_tree(self, item):
-        """Treeviewへ行データを挿入し、エラー種別・縞模様のタグを割り当てる"""
+        """Treeviewへ行データを挿入し、操作列「開く ↗」および色分けタグを割り当てる"""
         current_count = len(self.tree.get_children())
         if item["type"] == "読込スキップ":
             row_tag = "skip"
@@ -2005,12 +2013,21 @@ class DailyReportCheckerApp:
         else:
             row_tag = "even" if current_count % 2 == 0 else "odd"
         self.tree.insert("", tk.END, values=(
+            "開く ↗",
             item["basename"],
             item["sheet"],
             item["cell"],
             item["type"],
             item["detail"]
         ), tags=(item["filepath"], row_tag))
+
+    def _extract_data_values(self, raw_values):
+        """Treeview行のvaluesから操作列を除いた5要素(ファイル名, シート名, セル位置, エラー区分, 詳細)を取り出す"""
+        if not raw_values:
+            return ()
+        if len(raw_values) >= 6:
+            return tuple(raw_values[1:6])
+        return tuple(raw_values)
 
     def _update_result_count(self):
         """表示中件数と全エラー件数のバッジを更新する"""
@@ -2040,6 +2057,7 @@ class DailyReportCheckerApp:
         self._apply_sort_to_tree()
 
     def _update_tree_headings(self):
+        self.tree.heading("open_action", text="操作")
         base_titles = {
             "file_path": "ファイル名",
             "sheet_name": "シート名",
@@ -2067,7 +2085,7 @@ class DailyReportCheckerApp:
         children = list(self.tree.get_children())
 
         def _key(iid):
-            vals = self.tree.item(iid, "values")
+            vals = self._extract_data_values(self.tree.item(iid, "values"))
             v = vals[idx] if idx < len(vals) else ""
             if self.sort_col == "cell_pos":
                 return self._cell_sort_key(v)
@@ -2078,7 +2096,7 @@ class DailyReportCheckerApp:
             self.tree.move(iid, "", pos)
             tags = list(self.tree.item(iid, "tags"))
             filepath_tag = tags[0] if tags else ""
-            vals = self.tree.item(iid, "values")
+            vals = self._extract_data_values(self.tree.item(iid, "values"))
             err_type = vals[3] if len(vals) > 3 else ""
             if err_type == "読込スキップ":
                 row_tag = "skip"
@@ -2136,25 +2154,272 @@ class DailyReportCheckerApp:
             messagebox.showinfo("チェック完了", "入力ミスは検出されませんでした。")
 
     def _get_selected_tree_record(self):
-        """現在選択されているTreeview行の (filepath, values) を返す"""
+        """現在選択されているTreeview行の (filepath, data_values[5要素]) を返す"""
         selected = self.tree.selection()
         if not selected:
             return None, None
         iid = selected[0]
-        values = self.tree.item(iid, "values")
+        values = self._extract_data_values(self.tree.item(iid, "values"))
         tags = self.tree.item(iid, "tags")
         filepath = tags[0] if tags else ""
         return filepath, values
 
-    def _open_excel_file(self, filepath):
-        """Windows標準の関連付けアプリ(Excel)で対象ファイルを開く"""
+    def _on_tree_motion(self, event):
+        """「開く ↗」列の上にあるときだけカーソルを指マークに変更する"""
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        row_id = self.tree.identify_row(event.y)
+        if region == "cell" and col == "#1" and row_id:
+            self.tree.config(cursor="hand2")
+        else:
+            self.tree.config(cursor="")
+
+    def _on_tree_click_release(self, event):
+        """「開く ↗」列のクリックで対象Excelファイルを開き、該当シート・セルを選択状態にする"""
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        row_id = self.tree.identify_row(event.y)
+        if region != "cell" or col != "#1" or not row_id:
+            return
+        self.tree.selection_set(row_id)
+        values = self._extract_data_values(self.tree.item(row_id, "values"))
+        tags = self.tree.item(row_id, "tags")
+        filepath = tags[0] if tags else ""
+        if values and len(values) >= 3:
+            self._open_excel_file(filepath, values[1], values[2])
+
+    def _on_tree_double_click(self, event):
+        """「開く ↗」列以外のダブルクリックでエラー詳細ポップアップを表示する"""
+        col = self.tree.identify_column(event.x)
+        if col == "#1":
+            return
+        self._show_detail_popup(event)
+
+    def _is_valid_cell_ref(self, cell_pos):
+        """ExcelのA1形式セル番地（例: B8, AR12）かどうか判定する"""
+        if not cell_pos:
+            return False
+        return bool(re.match(r"^[A-Za-z]{1,3}\d{1,7}$", str(cell_pos).strip()))
+
+    def _open_excel_file(self, filepath, sheet_name=None, cell_pos=None):
+        """
+        対象Excelファイルを開き、指定されたシート・セルが選択・表示された状態にする。
+        UIを固まらせないよう別スレッドでExcel COM操作を実行し、失敗時はos.startfileへフォールバックする。
+        """
         if not filepath or not os.path.exists(filepath):
             messagebox.showerror("エラー", f"対象ファイルが見つかりませんでした:\n{filepath}")
             return
-        try:
-            os.startfile(os.path.normpath(filepath))
-        except Exception as e:
-            messagebox.showerror("エラー", f"ファイルを開けませんでした:\n{str(e)}")
+
+        norm_path = os.path.normpath(os.path.abspath(filepath))
+        target_sheet = str(sheet_name).strip() if sheet_name else ""
+        target_cell = str(cell_pos).strip() if cell_pos else ""
+        has_valid_sheet = bool(target_sheet) and target_sheet not in ("ファイル全体", "不明")
+        has_valid_cell = self._is_valid_cell_ref(target_cell)
+
+        label_info = os.path.basename(norm_path)
+        if has_valid_sheet and has_valid_cell:
+            label_info += f" ({target_sheet}!{target_cell})"
+        elif has_valid_sheet:
+            label_info += f" ({target_sheet})"
+        self.status_label.config(text=f"Excelを開いています: {label_info} ...")
+
+        def _worker():
+            pythoncom_mod = None
+            co_initialized = False
+            excel = None
+            wb = None
+            created_new_excel = False
+            try:
+                import pythoncom
+                import win32com.client
+                pythoncom_mod = pythoncom
+                pythoncom_mod.CoInitialize()
+                co_initialized = True
+
+                norm_key = os.path.normcase(norm_path)
+
+                # 既に起動中のExcelがあり、対象ファイルを開いている場合はそれを再利用する
+                try:
+                    active_excel = win32com.client.GetActiveObject("Excel.Application")
+                    for open_wb in active_excel.Workbooks:
+                        try:
+                            if os.path.normcase(os.path.abspath(open_wb.FullName)) == norm_key:
+                                excel = active_excel
+                                wb = open_wb
+                                break
+                        except Exception:
+                            continue
+                    # 対象ファイル未オープンでも既存Excelが正常に応答するなら利用候補にする
+                    if excel is None:
+                        _ = active_excel.Workbooks.Count
+                        excel = active_excel
+                except Exception:
+                    excel = None
+                    wb = None
+
+                def _create_new_excel():
+                    try:
+                        return win32com.client.DispatchEx("Excel.Application")
+                    except Exception:
+                        return win32com.client.Dispatch("Excel.Application")
+
+                if excel is None:
+                    excel = _create_new_excel()
+                    created_new_excel = True
+
+                def _open_and_navigate(app_obj, existing_wb):
+                    # ブックを開く際・シート切替・セル選択時に、.xlsm内の自動実行マクロ
+                    # (Workbook_Open / Worksheet_Activate等) が発火してエラーダイアログで止まるのを防止する
+                    prev_events = None
+                    prev_sec = None
+                    prev_alerts = None
+                    try:
+                        prev_events = app_obj.EnableEvents
+                        app_obj.EnableEvents = False
+                    except Exception:
+                        pass
+                    try:
+                        prev_sec = app_obj.AutomationSecurity
+                        app_obj.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+                    except Exception:
+                        pass
+                    try:
+                        prev_alerts = app_obj.DisplayAlerts
+                        app_obj.DisplayAlerts = False
+                    except Exception:
+                        pass
+
+                    opened_wb = existing_wb
+                    msg_text = f"Excelを開きました: {os.path.basename(norm_path)}"
+                    try:
+                        if opened_wb is None:
+                            try:
+                                opened_wb = app_obj.Workbooks.Open(
+                                    norm_path,
+                                    UpdateLinks=0,
+                                    IgnoreReadOnlyRecommended=True,
+                                    Notify=False,
+                                )
+                            except TypeError:
+                                opened_wb = app_obj.Workbooks.Open(norm_path, UpdateLinks=0)
+
+                        # ウィンドウを可視化・最大化してからシート切替・セル選択を行うとCOMエラーが起きにくい
+                        app_obj.Visible = True
+                        try:
+                            app_obj.WindowState = -4137  # xlMaximized
+                        except Exception:
+                            pass
+                        try:
+                            opened_wb.Activate()
+                        except Exception:
+                            pass
+                        try:
+                            if opened_wb.Windows.Count >= 1:
+                                opened_wb.Windows(1).WindowState = -4137  # xlMaximized
+                        except Exception:
+                            pass
+
+                        # 対象シートをアクティブ化し、該当セルを選択して画面にスクロール表示
+                        if has_valid_sheet:
+                            ws = None
+                            try:
+                                ws = opened_wb.Worksheets(target_sheet)
+                                # 非表示シート(xlSheetVisible=-1以外)は無理にアクティブ化しない
+                                if getattr(ws, "Visible", -1) == -1:
+                                    ws.Activate()
+                                    msg_text += f" / シート: {target_sheet}"
+                                else:
+                                    ws = None
+                            except Exception:
+                                ws = None
+
+                            if ws is not None and has_valid_cell:
+                                try:
+                                    target_range = ws.Range(target_cell)
+                                    app_obj.Goto(target_range, True)
+                                    try:
+                                        target_range.Select()
+                                    except Exception:
+                                        pass
+                                    msg_text += f" / セル: {target_cell} を選択"
+                                except Exception:
+                                    pass
+                    finally:
+                        # Excelの既存設定を必ず元に戻す
+                        if prev_events is not None:
+                            try:
+                                app_obj.EnableEvents = prev_events
+                            except Exception:
+                                pass
+                        if prev_sec is not None:
+                            try:
+                                app_obj.AutomationSecurity = prev_sec
+                            except Exception:
+                                pass
+                        if prev_alerts is not None:
+                            try:
+                                app_obj.DisplayAlerts = prev_alerts
+                            except Exception:
+                                pass
+                    return opened_wb, msg_text
+
+                # 既存Excelが編集中などでCOM拒否された場合は、独立した新規Excelでリトライする
+                try:
+                    wb, navigated_msg = _open_and_navigate(excel, wb)
+                except Exception:
+                    if not created_new_excel:
+                        excel = _create_new_excel()
+                        created_new_excel = True
+                        wb = None
+                        wb, navigated_msg = _open_and_navigate(excel, None)
+                    else:
+                        raise
+
+                # Win32 APIでも確実に最大化＋前面表示する
+                try:
+                    import ctypes
+                    hwnd = getattr(excel, "Hwnd", 0)
+                    if hwnd:
+                        ctypes.windll.user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+                        ctypes.windll.user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+
+                try:
+                    self.root.after(0, lambda m=navigated_msg: self.status_label.config(text=m))
+                except Exception:
+                    pass
+
+            except Exception:
+                # 新規起動したExcelが非表示のまま裏に残るのを防止するため、ブック未オープンなら終了する
+                if created_new_excel and excel is not None and wb is None:
+                    try:
+                        if getattr(excel.Workbooks, "Count", 0) == 0:
+                            excel.Quit()
+                    except Exception:
+                        pass
+                # pywin32 未導入やCOM操作失敗時は通常の関連付け起動にフォールバック
+                try:
+                    os.startfile(norm_path)
+                    msg = f"Excelを開きました: {os.path.basename(norm_path)}（セル自動選択は利用できませんでした）"
+                    try:
+                        self.root.after(0, lambda m=msg: self.status_label.config(text=m))
+                    except Exception:
+                        pass
+                except Exception as e2:
+                    err_str = str(e2)
+                    try:
+                        self.root.after(0, lambda s=err_str: messagebox.showerror("エラー", f"ファイルを開けませんでした:\n{s}"))
+                    except Exception:
+                        pass
+            finally:
+                if co_initialized and pythoncom_mod is not None:
+                    try:
+                        pythoncom_mod.CoUninitialize()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _open_containing_folder(self, filepath):
         """エクスプローラーで保存先フォルダを開き、対象ファイルを選択状態にする"""
@@ -2201,7 +2466,10 @@ class DailyReportCheckerApp:
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="エラー詳細を表示", command=lambda: self._show_detail_popup(None))
         menu.add_separator()
-        menu.add_command(label="このExcelファイルを開く", command=lambda: self._open_excel_file(filepath))
+        menu.add_command(
+            label="Excelを開いて該当セルを選択",
+            command=lambda: self._open_excel_file(filepath, values[1], values[2])
+        )
         menu.add_command(label="保存先フォルダを開く", command=lambda: self._open_containing_folder(filepath))
         menu.add_separator()
         menu.add_command(label="エラー内容をコピー", command=lambda: self._copy_error_record(filepath, values))
@@ -2232,7 +2500,7 @@ class DailyReportCheckerApp:
                 writer = csv.writer(f)
                 writer.writerow(["ファイル名", "ファイルパス", "シート名", "セル位置", "エラー区分", "エラー詳細内容"])
                 for item_id in items:
-                    values = self.tree.item(item_id, "values")
+                    values = self._extract_data_values(self.tree.item(item_id, "values"))
                     tags = self.tree.item(item_id, "tags")
                     filepath = tags[0] if tags else ""
                     writer.writerow([
@@ -2335,7 +2603,11 @@ class DailyReportCheckerApp:
         footer = tk.Frame(popup, bg=self.bg_color, padx=16, pady=10)
         footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-        ttk.Button(footer, text="このExcelファイルを開く", command=lambda: self._open_excel_file(filepath)).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            footer,
+            text="Excelを開いて該当セルを選択",
+            command=lambda: self._open_excel_file(filepath, values[1], values[2])
+        ).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(footer, text="保存先フォルダを開く", command=lambda: self._open_containing_folder(filepath)).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(footer, text="内容をコピー", command=lambda: self._copy_error_record(filepath, values)).pack(side=tk.LEFT)
 
@@ -2388,14 +2660,22 @@ class DailyReportCheckerApp:
             headers = ["ファイル名", "シート名", "セル位置", "エラー区分", "エラー詳細内容"]
             rows_data = [headers]
             for item_id in items:
-                values = self.tree.item(item_id, "values")
+                values = self._extract_data_values(self.tree.item(item_id, "values"))
                 rows_data.append([str(values[col]) if col < len(values) else "" for col in range(5)])
 
             total_rows = len(rows_data)
-            ws.Range(ws.Cells(1, 1), ws.Cells(total_rows, 5)).Value = rows_data
+            used_range = ws.Range(ws.Cells(1, 1), ws.Cells(total_rows, 5))
+            # '='等で始まる詳細文字列が数式として誤解釈(#NAME?等)されるのを防ぐため文字列書式を設定
+            try:
+                used_range.NumberFormatLocal = "@"
+            except Exception:
+                try:
+                    used_range.NumberFormat = "@"
+                except Exception:
+                    pass
+            used_range.Value = tuple(tuple(r) for r in rows_data)
                     
             # 書式設定（罫線とレイアウト）
-            used_range = ws.Range(ws.Cells(1, 1), ws.Cells(total_rows, 5))
             
             # 罫線を引く (xlContinuous=1)
             for border_id in range(7, 13):
@@ -2451,7 +2731,7 @@ class DailyReportCheckerApp:
                     wb.Close(SaveChanges=False)
                 if 'excel' in locals():
                     excel.Quit()
-            except:
+            except Exception:
                 pass
 
     # ==========================================
@@ -2584,46 +2864,52 @@ class DailyReportCheckerApp:
                 # 値ベースのチェック（1シートにつきXMLパースを1回だけ実施し、全チェックで使い回す）
                 if wb is not None:
                     sheet = wb[sheet_name]
-                    if sheet.max_row is not None and sheet.max_row > 0:
+                    # max_row == 0 の空シートのみ除外し、dimension欠落で max_row is None の場合もチェック漏れを防ぐ
+                    if sheet.max_row != 0:
                         max_row_needed = 0
+                        unbounded_rows = False
                         if need_smart:
                             max_row_needed = max(max_row_needed, 250)
                         if need_mng or need_code or need_num:
                             row_lim = end_row_val if end_row_val is not None else sheet.max_row
-                            max_row_needed = max(max_row_needed, row_lim)
+                            if row_lim is None:
+                                unbounded_rows = True
+                            else:
+                                max_row_needed = max(max_row_needed, row_lim)
                         if need_time:
                             max_row_needed = max(max_row_needed, 7)
 
+                        iter_max_row = None if unbounded_rows else max_row_needed
                         sheet_rows = list(
                             sheet.iter_rows(
                                 min_row=1,
-                                max_row=max_row_needed,
+                                max_row=iter_max_row,
                                 max_col=max_col_base,
                                 values_only=True,
                             )
                         )
+                        if sheet_rows:
+                            # 1. 氏名・日付等のスマートスキャンチェック
+                            if need_smart:
+                                self._scan_sheet_data_xlsx(sheet_rows, sheet_name, errors)
 
-                        # 1. 氏名・日付等のスマートスキャンチェック
-                        if need_smart:
-                            self._scan_sheet_data_xlsx(sheet_rows, sheet_name, errors)
+                            # 2. & 3. 管理No・コードの未入力整合性検証
+                            if need_mng or need_code:
+                                self._check_code_integrity_xlsx(
+                                    sheet_rows, sheet_name, errors, start_row_val, end_row_val, cols_info, check_cfg
+                                )
 
-                        # 2. & 3. 管理No・コードの未入力整合性検証
-                        if need_mng or need_code:
-                            self._check_code_integrity_xlsx(
-                                sheet_rows, sheet_name, errors, start_row_val, end_row_val, cols_info, check_cfg
-                            )
+                            # 5. 時間単位チェック (倍数可変)
+                            if need_time:
+                                self._check_time_multiples_xlsx(
+                                    sheet_rows, sheet_name, errors, check_cfg.get("time_multiple_val", 60)
+                                )
 
-                        # 5. 時間単位チェック (倍数可変)
-                        if need_time:
-                            self._check_time_multiples_xlsx(
-                                sheet_rows, sheet_name, errors, check_cfg.get("time_multiple_val", 60)
-                            )
-
-                        # 4. 数値フォーマットチェック (空白か数値以外の検証)
-                        if need_num:
-                            self._check_numeric_format_xlsx(
-                                sheet_rows, sheet_name, errors, start_row_val, end_row_val, cols_info
-                            )
+                            # 4. 数値フォーマットチェック (空白か数値以外の検証)
+                            if need_num:
+                                self._check_numeric_format_xlsx(
+                                    sheet_rows, sheet_name, errors, start_row_val, end_row_val, cols_info
+                                )
 
                 # 6. 基準テンプレート比較
                 if wb_formula is not None and sheet_name in self.template_cache:
