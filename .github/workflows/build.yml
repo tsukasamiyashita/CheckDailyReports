@@ -33,8 +33,6 @@ jobs:
         --icon icon.ico 
         --add-data "README.md;." 
         --add-data "icon.ico;." 
-        --collect-all PySide6 
-        --hidden-import jpholiday 
         app.py
 
     - name: Upload Artifact
